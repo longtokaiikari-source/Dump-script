@@ -56,6 +56,7 @@ local Config = {
 	CaptureIncoming = false,
 	MaxCallSites = 20000,
 	MaxTreeLines = 250000,
+	CapturePerRemote = 300,
 	Services = {
 		Workspace = true,
 		ReplicatedStorage = true,
@@ -1713,6 +1714,7 @@ local function inCore(inst)
 		end
 	end
 	for _, root in ipairs(coreRoots) do
+		if inst == root then return true end
 		local okD, inside = pcall(function() return inst:IsDescendantOf(root) end)
 		if okD and inside then return true end
 	end
@@ -2186,7 +2188,7 @@ local function dumpValues()
 end
 
 -- live state of the runtime hooks and listeners, shown in meta.txt
-local RuntimeState = { outgoingHooks = 0, incomingListeners = 0 }
+local RuntimeState = { outgoingHooks = 0, incomingListeners = 0, hookCalls = 0, hookErrors = 0, lastHookError = "", selfTest = "not run" }
 -- who we are, where we are, on which build
 local function writeMeta()
 	local lines = {}
@@ -2215,7 +2217,8 @@ local function writeMeta()
 	add("WalkSpeed", function() return hum.WalkSpeed end)
 	add("JumpPower", function() return hum.JumpPower end)
 	add("JumpHeight", function() return hum.JumpHeight end)
-	add("NetworkSpy", function() return Config.NetworkSpyActive and ("ON, outgoing hooks " .. tostring(RuntimeState.outgoingHooks) .. "/3") or "off" end)
+	add("NetworkSpy", function() return Config.NetworkSpyActive and ("ON, hooks " .. tostring(RuntimeState.outgoingHooks) .. "/3, hook calls seen " .. tostring(RuntimeState.hookCalls) .. ", hook errors " .. tostring(RuntimeState.hookErrors) .. ", self-test " .. RuntimeState.selfTest) or "off" end)
+	add("LastHookErr", function() return RuntimeState.lastHookError ~= "" and RuntimeState.lastHookError or "-" end)
 	add("CaptureIncoming", function() return Config.CaptureIncoming and ("ON, listeners " .. tostring(RuntimeState.incomingListeners)) or "off" end)
 	add("DecompileCap", function() return Config.MaxDecompileSize > 0 and (tostring(math.floor(Config.MaxDecompileSize / 1048576)) .. " MB") or "unlimited" end)
 
@@ -2618,6 +2621,13 @@ do
 	local spyInitialized = false
 	local incomingConns = {}
 	local capturedCount = 0
+	local perRemote = {}
+
+	local function allowRemote(path)
+		local n = (perRemote[path] or 0) + 1
+		perRemote[path] = n
+		return n <= Config.CapturePerRemote
+	end
 
 	local function serializeValue(v, depth)
 		depth = depth or 0
@@ -2673,20 +2683,27 @@ do
 			if type(original) ~= "function" then return false end
 			local old
 			old = hookfunction(original, function(self, ...)
+				RuntimeState.hookCalls = RuntimeState.hookCalls + 1
 				if Config.NetworkSpyActive and capturedCount < CAPTURE_LIMIT then
-					-- capture must never break the game's own call: anything that fails in here is swallowed
-					pcall(function(...)
+					-- capture must never break the game's own call: anything that fails in here is recorded and swallowed
+					local okCap, errCap = pcall(function(...)
 						local selfPath = fullNameOf(self)
-						local callerPath = "?"
-						if getcallingscript then
-							local okC, cs = pcall(getcallingscript)
-							if okC and cs then callerPath = fullNameOf(cs) end
+						if allowRemote(selfPath) then
+							local callerPath = "?"
+							if getcallingscript then
+								local okC, cs = pcall(getcallingscript)
+								if okC and cs then callerPath = fullNameOf(cs) end
+							end
+							local argText = formatArgs(...)
+							task.spawn(function()
+								captureWrite(string.format("[%s] %s  caller=%s\n    %s", label, selfPath, callerPath, argText))
+							end)
 						end
-						local argText = formatArgs(...)
-						task.spawn(function()
-							captureWrite(string.format("[%s] %s  caller=%s\n    %s", label, selfPath, callerPath, argText))
-						end)
 					end, ...)
+					if not okCap then
+						RuntimeState.hookErrors = RuntimeState.hookErrors + 1
+						RuntimeState.lastHookError = tostring(errCap)
+					end
 				end
 				return old(self, ...)
 			end)
@@ -2703,13 +2720,25 @@ do
 		local c = hookOutgoing("RemoteFunction", "InvokeServer", "INVOKE")
 		local count = (a and 1 or 0) + (b and 1 or 0) + (c and 1 or 0)
 		RuntimeState.outgoingHooks = count
+
+		-- self-test: a RemoteEvent that is never parented should not reach the server,
+		-- but a working hook still sees the call
+		local before = RuntimeState.hookCalls
+		pcall(function()
+			local probeRemote = Instance.new("RemoteEvent")
+			probeRemote:FireServer("__mtc_selftest__")
+			probeRemote:Destroy()
+		end)
+		local seen = RuntimeState.hookCalls > before
+		RuntimeState.selfTest = seen and "PASS (hook sees calls)" or "FAIL (hook never called)"
+
 		if count > 0 then
-			addLog(string.format("[SYS] Outgoing capture: %d/3 hooks -> %s", count, CAPTURE_FILE), Color3.fromRGB(80, 250, 200))
+			addLog(string.format("[SYS] Outgoing capture: %d/3 hooks, self-test %s", count, RuntimeState.selfTest),
+				seen and Color3.fromRGB(80, 250, 200) or Color3.fromRGB(250, 160, 80))
 		else
 			addLog("[SYS] Outgoing capture failed (no hookfunction in executor).", Color3.fromRGB(250, 100, 100))
 		end
 	end
-
 	function setIncomingCapture(on)
 		for _, conn in ipairs(incomingConns) do
 			pcall(function() conn:Disconnect() end)
@@ -2729,7 +2758,11 @@ do
 					local path = fullNameOf(inst)
 					local okC, conn = pcall(function()
 						return inst.OnClientEvent:Connect(function(...)
-							captureWrite("[IN] " .. path .. "\n    " .. formatArgs(...))
+							pcall(function(...)
+								if allowRemote(path) then
+									captureWrite("[IN] " .. path .. "\n    " .. formatArgs(...))
+								end
+							end, ...)
 						end)
 					end)
 					if okC and conn then
@@ -2742,6 +2775,7 @@ do
 		RuntimeState.incomingListeners = count
 		addLog(string.format("[SYS] Incoming capture ON: %d remote events listening (re-toggle after new remotes appear)", count), Color3.fromRGB(80, 250, 200))
 	end
+
 end
 
 addLog("Super Dumper Pro v5.0 (3-Phase) loaded.", Color3.fromRGB(150, 100, 255))
